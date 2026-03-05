@@ -75,7 +75,8 @@ defmodule SymphonyElixir.MixProject do
       {:solid, "~> 1.2"},
       {:nimble_options, "~> 1.1"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:dialyxir, "~> 1.4", only: [:dev], runtime: false}
+      {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
+      {:file_system, "~> 1.0"}
     ]
   end
 
