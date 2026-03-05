@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Telemetry, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -76,8 +76,21 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   def handle_info(:run_poll_cycle, state) do
+    Telemetry.poll_start(%{})
+    poll_start_ms = System.monotonic_time(:millisecond)
+
     state = refresh_runtime_config(state)
+    running_before = map_size(state.running)
     state = maybe_dispatch(state)
+    dispatched_count = map_size(state.running) - running_before
+
+    poll_duration_ms = System.monotonic_time(:millisecond) - poll_start_ms
+
+    Telemetry.poll_stop(poll_duration_ms, %{
+      dispatched_count: dispatched_count,
+      running_count: map_size(state.running)
+    })
+
     now_ms = System.monotonic_time(:millisecond)
     next_poll_due_at_ms = now_ms + state.poll_interval_ms
     :ok = schedule_tick(state.poll_interval_ms)
@@ -126,6 +139,11 @@ defmodule SymphonyElixir.Orchestrator do
 
         Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
 
+        Telemetry.worker_stop(
+          worker_duration_ms(running_entry),
+          %{issue_id: issue_id, identifier: running_entry.identifier, reason: reason}
+        )
+
         notify_dashboard()
         {:noreply, state}
     end
@@ -141,6 +159,18 @@ defmodule SymphonyElixir.Orchestrator do
 
       running_entry ->
         {updated_running_entry, token_delta} = integrate_codex_update(running_entry, update)
+
+        if token_delta.input_tokens > 0 or token_delta.output_tokens > 0 or
+             token_delta.total_tokens > 0 do
+          Telemetry.codex_tokens(
+            %{
+              input_tokens: token_delta.input_tokens,
+              output_tokens: token_delta.output_tokens,
+              total_tokens: token_delta.total_tokens
+            },
+            %{issue_id: issue_id}
+          )
+        end
 
         state =
           state
@@ -237,24 +267,30 @@ defmodule SymphonyElixir.Orchestrator do
     state = reconcile_stalled_running_issues(state)
     running_ids = Map.keys(state.running)
 
-    if running_ids == [] do
-      state
-    else
-      case Tracker.fetch_issue_states_by_ids(running_ids) do
-        {:ok, issues} ->
-          reconcile_running_issue_states(
-            issues,
-            state,
-            active_state_set(),
-            terminal_state_set()
-          )
+    result =
+      if running_ids == [] do
+        state
+      else
+        case Tracker.fetch_issue_states_by_ids(running_ids) do
+          {:ok, issues} ->
+            reconcile_running_issue_states(
+              issues,
+              state,
+              active_state_set(),
+              terminal_state_set()
+            )
 
-        {:error, reason} ->
-          Logger.debug("Failed to refresh running issue states: #{inspect(reason)}; keeping active workers")
+          {:error, reason} ->
+            Logger.debug(
+              "Failed to refresh running issue states: #{inspect(reason)}; keeping active workers"
+            )
 
-          state
+            state
+        end
       end
-    end
+
+    Telemetry.reconciliation_stop(%{running_count: map_size(result.running)})
+    result
   end
 
   @doc false
@@ -605,6 +641,7 @@ defmodule SymphonyElixir.Orchestrator do
         ref = Process.monitor(pid)
 
         Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)}")
+        Telemetry.dispatch(%{issue_id: issue.id, identifier: issue.identifier})
 
         running =
           Map.put(state.running, issue.id, %{
@@ -693,6 +730,12 @@ defmodule SymphonyElixir.Orchestrator do
     error_suffix = if is_binary(error), do: " error=#{error}", else: ""
 
     Logger.warning("Retrying issue_id=#{issue_id} issue_identifier=#{identifier} in #{delay_ms}ms (attempt #{next_attempt})#{error_suffix}")
+
+    Telemetry.worker_retry(%{
+      issue_id: issue_id,
+      identifier: identifier,
+      attempt: next_attempt
+    })
 
     %{
       state
@@ -1443,6 +1486,12 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp running_seconds(_started_at, _now), do: 0
+
+  defp worker_duration_ms(%{started_at: %DateTime{} = started_at}) do
+    max(0, DateTime.diff(DateTime.utc_now(), started_at, :millisecond))
+  end
+
+  defp worker_duration_ms(_running_entry), do: 0
 
   defp integer_like(value) when is_integer(value) and value >= 0, do: value
 
